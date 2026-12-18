@@ -4,6 +4,7 @@ import AuthDialog from './AuthDialog'
 import {
   Bookmark,
   Camera,
+  Check,
   Compass,
   Heart,
   Home,
@@ -15,6 +16,10 @@ import {
   Send,
   Settings2,
   Sparkles,
+  Trash2,
+  LockKeyhole,
+  Users,
+  Globe2,
   UserRound,
   X,
 } from 'lucide-react'
@@ -35,6 +40,9 @@ type Post = {
   comments: string[]
   createdAt: string
   isMine?: boolean
+  ownerId?: string
+  mediaPath?: string
+  visibility?: 'public' | 'followers' | 'private'
 }
 
 type NavItem = 'Home' | 'Explore' | 'Saved' | 'Profile'
@@ -120,10 +128,54 @@ function formatLikes(likes: number) {
   return new Intl.NumberFormat('en', { notation: likes > 9999 ? 'compact' : 'standard' }).format(likes)
 }
 
+async function loadSharedPosts(): Promise<Post[]> {
+  if (!supabase) return []
+  const { data, error } = await supabase
+    .from('posts')
+    .select('id, owner_id, caption, location, media_path, visibility, created_at')
+    .order('created_at', { ascending: false })
+    .limit(40)
+  if (error) throw error
+
+  const rows = data ?? []
+  const ownerIds = [...new Set(rows.map((post) => post.owner_id))]
+  const { data: profiles, error: profileError } = ownerIds.length
+    ? await supabase.from('profiles').select('id, username, display_name, avatar_url').in('id', ownerIds)
+    : { data: [], error: null }
+  if (profileError) throw profileError
+  const profileById = new Map((profiles ?? []).map((profile) => [profile.id, profile]))
+
+  return Promise.all(rows.map(async (row) => {
+    const profile = profileById.get(row.owner_id)
+    const { data: signedMedia, error: mediaError } = await supabase!.storage
+      .from('post-media')
+      .createSignedUrl(row.media_path, 5 * 60)
+    if (mediaError) throw mediaError
+    return {
+      id: row.id,
+      ownerId: row.owner_id,
+      mediaPath: row.media_path,
+      visibility: row.visibility,
+      username: profile?.username ?? 'member',
+      name: profile?.display_name ?? 'Member',
+      avatar: profile?.avatar_url ?? currentUser.avatar,
+      image: signedMedia.signedUrl,
+      caption: row.caption,
+      location: row.location,
+      likes: 0,
+      liked: false,
+      saved: false,
+      comments: [],
+      createdAt: new Date(row.created_at).toLocaleDateString(),
+    }
+  }))
+}
+
 function App() {
   const [posts, setPosts] = useState<Post[]>(readPosts)
-  const [authUser, setAuthUser] = useState<{ email: string; name: string } | null>(null)
-  const [isAuthDialogOpen, setIsAuthDialogOpen] = useState(false)
+  const [authUser, setAuthUser] = useState<{ id: string; email: string; name: string } | null>(null)
+  const [isAuthDialogOpen, setIsAuthDialogOpen] = useState(!supabase)
+  const [isAuthReady, setIsAuthReady] = useState(!supabase)
   const [activeNav, setActiveNav] = useState<NavItem>('Home')
   const [query, setQuery] = useState('')
   const [isMobileSearchOpen, setIsMobileSearchOpen] = useState(false)
@@ -132,28 +184,48 @@ function App() {
   const [draftImage, setDraftImage] = useState('')
   const [draftImageName, setDraftImageName] = useState('')
   const [isCompressing, setIsCompressing] = useState(false)
+  const [isPublishing, setIsPublishing] = useState(false)
+  const [postVisibility, setPostVisibility] = useState<'public' | 'followers' | 'private'>('public')
+  const [accountPrivacy, setAccountPrivacy] = useState<{ userId: string; isPrivate: boolean } | null>(null)
+  const [openPostMenu, setOpenPostMenu] = useState<string | null>(null)
   const [notice, setNotice] = useState('')
   const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({})
   const [openComments, setOpenComments] = useState<Record<string, boolean>>({})
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const isPrivateAccount = Boolean(accountPrivacy && accountPrivacy.userId === authUser?.id && accountPrivacy.isPrivate)
 
   useEffect(() => {
     if (!supabase) return
     let active = true
-    void supabase.auth.getSession().then(({ data }) => {
+    void supabase.auth.getSession().then(({ data, error }) => {
+      if (error) throw error
       if (!active) return
       const user = data.session?.user
       setAuthUser(user ? {
+        id: user.id,
         email: user.email ?? '',
         name: String(user.user_metadata.display_name ?? user.email?.split('@')[0] ?? 'Member'),
       } : null)
+      setIsAuthDialogOpen(!user)
+    }).catch((error: unknown) => {
+      console.error('Could not check the current session:', error)
+      if (active) {
+        setIsAuthDialogOpen(true)
+        setNotice('Could not check your sign-in session. Please try again.')
+      }
+    }).finally(() => {
+      if (active) setIsAuthReady(true)
     })
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
       const user = session?.user
       setAuthUser(user ? {
+        id: user.id,
         email: user.email ?? '',
         name: String(user.user_metadata.display_name ?? user.email?.split('@')[0] ?? 'Member'),
       } : null)
+      if (user) setIsAuthDialogOpen(false)
+      else if (event === 'SIGNED_OUT' || event === 'INITIAL_SESSION') setIsAuthDialogOpen(true)
+      if (event === 'SIGNED_IN') setActiveNav('Home')
     })
     return () => {
       active = false
@@ -162,6 +234,48 @@ function App() {
   }, [])
 
   useEffect(() => {
+    if (!supabase) return
+    let active = true
+    void loadSharedPosts().then((sharedPosts) => {
+      if (active) setPosts([...sharedPosts, ...starterPosts])
+    }).catch((error: unknown) => {
+      console.error('Could not load shared posts:', error)
+      if (active) setNotice('Could not load shared posts. Check your Supabase setup and policies.')
+    })
+    return () => { active = false }
+  }, [authUser])
+
+  useEffect(() => {
+    if (!supabase || !authUser) {
+      return
+    }
+    let active = true
+    const fallbackUsername = `member_${authUser.id.slice(0, 8)}`
+    const username = authUser.email.split('@')[0]?.replace(/[^a-zA-Z0-9._]/g, '').slice(0, 30) || fallbackUsername
+    void (async () => {
+      const { data: existing, error: lookupError } = await supabase!.from('profiles').select('id, is_private').eq('id', authUser.id).maybeSingle()
+      if (lookupError) throw lookupError
+      if (existing) {
+        setAccountPrivacy({ userId: authUser.id, isPrivate: existing.is_private })
+        return
+      }
+      const profile = { id: authUser.id, username, display_name: authUser.name }
+      let { error } = await supabase!.from('profiles').upsert(profile, { onConflict: 'id', ignoreDuplicates: true })
+      if (error) {
+        const retry = await supabase!.from('profiles').upsert({ ...profile, username: fallbackUsername }, { onConflict: 'id', ignoreDuplicates: true })
+        error = retry.error
+      }
+      if (error) throw error
+      setAccountPrivacy({ userId: authUser.id, isPrivate: false })
+    })().catch((error: unknown) => {
+      console.error('Could not initialize profile:', error)
+      if (active) setNotice('Profile setup failed. Apply the Supabase migration and try again.')
+    })
+    return () => { active = false }
+  }, [authUser])
+
+  useEffect(() => {
+    if (supabase) return
     try {
       localStorage.setItem('pocketsocial.posts.v1', JSON.stringify(posts))
     } catch {
@@ -178,13 +292,13 @@ function App() {
   const visiblePosts = useMemo(() => {
     let result = [...posts]
     if (activeNav === 'Saved') result = result.filter((post) => post.saved)
-    if (activeNav === 'Profile') result = result.filter((post) => post.isMine)
+    if (activeNav === 'Profile') result = result.filter((post) => authUser ? post.ownerId === authUser.id : post.isMine)
     if (query.trim()) {
       const term = query.toLowerCase()
       result = result.filter((post) => `${post.username} ${post.name} ${post.caption} ${post.location}`.toLowerCase().includes(term))
     }
     return result
-  }, [activeNav, posts, query])
+  }, [activeNav, authUser, posts, query])
 
   const activeUser = authUser ? {
     username: authUser.email.split('@')[0] || 'member',
@@ -233,12 +347,58 @@ function App() {
     }
   }
 
-  const createPost = (event: FormEvent<HTMLFormElement>) => {
+  const createPost = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (!draftImage) {
       setNotice('Add a photo before sharing your post.')
       return
     }
+    if (supabase && !authUser) {
+      setIsComposerOpen(false)
+      setIsAuthDialogOpen(true)
+      setNotice('Sign in to share a post with everyone.')
+      return
+    }
+    setIsPublishing(true)
+    let uploadedPath: string | null = null
+    try {
+      if (supabase && authUser) {
+        const fallbackUsername = `member_${authUser.id.slice(0, 8)}`
+        const username = authUser.email.split('@')[0]?.replace(/[^a-zA-Z0-9._]/g, '').slice(0, 30) || fallbackUsername
+        let { error: profileError } = await supabase.from('profiles').upsert({ id: authUser.id, username, display_name: authUser.name }, { onConflict: 'id', ignoreDuplicates: true })
+        if (profileError) {
+          const retry = await supabase.from('profiles').upsert({ id: authUser.id, username: fallbackUsername, display_name: authUser.name }, { onConflict: 'id', ignoreDuplicates: true })
+          profileError = retry.error
+        }
+        if (profileError) throw profileError
+        const postId = crypto.randomUUID()
+        const mediaBlob = await (await fetch(draftImage)).blob()
+        uploadedPath = `${authUser.id}/${postId}.jpg`
+        const { error: uploadError } = await supabase.storage.from('post-media').upload(uploadedPath, mediaBlob, { contentType: 'image/jpeg', upsert: false })
+        if (uploadError) throw uploadError
+        const { error: insertError } = await supabase.from('posts').insert({
+          id: postId,
+          owner_id: authUser.id,
+          caption: draftCaption.trim(),
+          location: 'Shared from your device',
+          media_path: uploadedPath,
+          visibility: postVisibility,
+        })
+        if (insertError) throw insertError
+        const { error: mediaRecordError } = await supabase.from('post_media').insert({
+          post_id: postId,
+          owner_id: authUser.id,
+          media_path: uploadedPath,
+          media_type: 'image',
+          position: 0,
+        })
+        if (mediaRecordError) {
+          await supabase.from('posts').delete().eq('id', postId).eq('owner_id', authUser.id)
+          throw mediaRecordError
+        }
+        const sharedPosts = await loadSharedPosts()
+        setPosts([...sharedPosts, ...starterPosts])
+      } else {
     const post: Post = {
       id: `post-${Date.now()}`,
       username: activeUser.username,
@@ -253,14 +413,74 @@ function App() {
       comments: [],
       createdAt: 'Just now',
       isMine: true,
+      visibility: postVisibility,
     }
     setPosts((current) => [post, ...current])
+      }
     setActiveNav('Home')
     setDraftCaption('')
     setDraftImage('')
     setDraftImageName('')
     setIsComposerOpen(false)
-    setNotice('Your photo is now in the feed.')
+    setNotice(supabase ? 'Your post is shared with the selected audience.' : 'Your post is saved on this device only. Connect Supabase to share it.')
+    } catch (error) {
+      if (uploadedPath && supabase) await supabase.storage.from('post-media').remove([uploadedPath])
+      console.error('Could not publish post:', error)
+      setNotice(error instanceof Error ? `Could not publish post: ${error.message}` : 'Could not publish this post.')
+    } finally {
+      setIsPublishing(false)
+    }
+  }
+
+  const deletePost = async (post: Post) => {
+    if (!window.confirm('Delete this post? This cannot be undone.')) return
+    if (supabase && post.ownerId) {
+      const { error } = await supabase.from('posts').delete().eq('id', post.id).eq('owner_id', authUser?.id)
+      if (error) {
+        setNotice(`Could not delete post: ${error.message}`)
+        return
+      }
+      if (post.mediaPath) {
+        const { error: mediaError } = await supabase.storage.from('post-media').remove([post.mediaPath])
+        if (mediaError) console.warn('Post deleted, but its media cleanup failed:', mediaError)
+      }
+      void loadSharedPosts().then((sharedPosts) => setPosts([...sharedPosts, ...starterPosts]))
+    } else {
+      setPosts((current) => current.filter((item) => item.id !== post.id))
+    }
+    setOpenPostMenu(null)
+    setNotice('Post deleted.')
+  }
+
+  const updatePostVisibility = async (post: Post, visibility: 'public' | 'followers' | 'private') => {
+    if (post.visibility === visibility) return
+    if (supabase && post.ownerId) {
+      const { error } = await supabase.from('posts').update({ visibility }).eq('id', post.id).eq('owner_id', authUser?.id)
+      if (error) {
+        setNotice(`Could not update post audience: ${error.message}`)
+        return
+      }
+    }
+    setPosts((current) => current.map((item) => item.id === post.id ? { ...item, visibility } : item))
+    setOpenPostMenu(null)
+    setNotice('Post audience updated.')
+    if (supabase) void loadSharedPosts().then((sharedPosts) => setPosts([...sharedPosts, ...starterPosts]))
+  }
+
+  const toggleAccountPrivacy = async () => {
+    if (!supabase || !authUser) {
+      setNotice('Sign in and connect Supabase to change account privacy.')
+      return
+    }
+    const nextValue = !isPrivateAccount
+    const { error } = await supabase.from('profiles').update({ is_private: nextValue }).eq('id', authUser.id)
+    if (error) {
+      setNotice(`Could not update privacy: ${error.message}`)
+      return
+    }
+    setAccountPrivacy({ userId: authUser.id, isPrivate: nextValue })
+    setNotice(nextValue ? 'Private account enabled. New followers must be accepted in Supabase.' : 'Your account is public.')
+    void loadSharedPosts().then((sharedPosts) => setPosts([...sharedPosts, ...starterPosts]))
   }
 
   const togglePost = (id: string, key: 'liked' | 'saved') => {
@@ -352,7 +572,7 @@ function App() {
 
           {activeNav === 'Profile' && <section className="profile-card">
             <img className="profile-avatar" src={currentUser.avatar} alt="" />
-            <div className="profile-info"><div><h2>{activeUser.name}</h2><span>@{activeUser.username}</span></div><p>Collecting small moments, one photo at a time. ☀️</p><div className="profile-stats"><span><b>{posts.filter((post) => post.isMine).length}</b> posts</span><span><b>248</b> followers</span><span><b>193</b> following</span></div></div>
+            <div className="profile-info"><div><h2>{activeUser.name}</h2><span>@{activeUser.username}</span></div><p>Collecting small moments, one photo at a time. ☀️</p><div className="profile-stats"><span><b>{posts.filter((post) => authUser ? post.ownerId === authUser.id : post.isMine).length}</b> posts</span><span><b>—</b> followers</span><span><b>—</b> following</span></div>{supabase && authUser && <button className="privacy-toggle" onClick={() => void toggleAccountPrivacy()}>{isPrivateAccount ? <LockKeyhole size={14} /> : <Globe2 size={14} />}{isPrivateAccount ? 'Private account' : 'Public account'}<span>· Change</span></button>}</div>
             {authUser ? <button className="edit-profile" onClick={() => void signOut()}><Settings2 size={15} /> Log out</button> : <button className="edit-profile" onClick={() => setIsAuthDialogOpen(true)}><Settings2 size={15} /> Sign in</button>}
           </section>}
 
@@ -361,7 +581,7 @@ function App() {
           <div className="feed-heading"><div><h2>{activeNav === 'Saved' ? 'Saved for later' : activeNav === 'Profile' ? 'Your posts' : activeNav === 'Explore' ? 'Fresh finds' : 'Your feed'}</h2><span>{visiblePosts.length} {visiblePosts.length === 1 ? 'post' : 'posts'}</span></div><button className="sort-button" onClick={() => setNotice('Showing the newest posts first.')}><Sparkles size={15} /> For you</button></div>
 
           {visiblePosts.length ? <div className="post-list">{visiblePosts.map((post) => <article className="post-card" key={post.id}>
-            <div className="post-header"><img className="avatar" src={post.avatar} alt="" /><div className="post-author"><strong>{post.username}</strong><span>{post.location}</span></div><span className="post-time">{post.createdAt}</span><button className="icon-button more-button" aria-label="More post options" onClick={() => setNotice('More post options are coming soon.')}><MoreHorizontal size={20} /></button></div>
+            <div className="post-header"><img className="avatar" src={post.avatar} alt="" /><div className="post-author"><strong>{post.username}</strong><span>{post.location}</span></div><span className="post-time">{post.createdAt}</span><div className="post-menu-wrap"><button className="icon-button more-button" aria-label="More post options" aria-expanded={openPostMenu === post.id} onClick={() => setOpenPostMenu((current) => current === post.id ? null : post.id)}><MoreHorizontal size={20} /></button>{openPostMenu === post.id && <div className="post-menu" role="menu">{(post.ownerId === authUser?.id || (!supabase && post.isMine)) ? <><span className="post-menu-label">Who can see it?</span>{([{ value: 'public', label: 'Everyone', icon: Globe2 }, { value: 'followers', label: 'Followers', icon: Users }, { value: 'private', label: 'Only me', icon: LockKeyhole }] as const).map(({ value, label, icon: AudienceIcon }) => <button className="audience-option" role="menuitem" key={value} onClick={() => void updatePostVisibility(post, value)}><AudienceIcon size={14} />{label}{post.visibility === value && <Check size={14} />}</button>)}<button className="delete-option" role="menuitem" onClick={() => void deletePost(post)}><Trash2 size={15} /> Delete post</button></> : <span>{post.visibility === 'followers' ? <Users size={14} /> : post.visibility === 'private' ? <LockKeyhole size={14} /> : <Globe2 size={14} />}{post.visibility ?? 'Public'}</span>}</div>}</div></div>
             <div className="post-image-wrap"><img className="post-image" src={post.image} alt={`Photo shared by ${post.name}`} loading="lazy" onDoubleClick={() => !post.liked && togglePost(post.id, 'liked')} /><button className={`image-heart ${post.liked ? 'is-liked' : ''}`} onClick={() => togglePost(post.id, 'liked')} aria-label={post.liked ? 'Unlike post' : 'Like post'}><Heart size={31} fill={post.liked ? 'currentColor' : 'none'} /></button></div>
             <div className="post-actions"><div className="action-group"><button className={`icon-button ${post.liked ? 'liked' : ''}`} onClick={() => togglePost(post.id, 'liked')} aria-label={post.liked ? 'Unlike post' : 'Like post'}><Heart size={22} fill={post.liked ? 'currentColor' : 'none'} /></button><button className="icon-button" onClick={() => setOpenComments((current) => ({ ...current, [post.id]: !current[post.id] }))} aria-label="Show comments"><MessageCircle size={21} /></button><button className="icon-button" onClick={() => setNotice('Sharing links will be available when accounts are connected.')} aria-label="Share post"><Send size={20} /></button></div><button className={`icon-button ${post.saved ? 'saved' : ''}`} onClick={() => togglePost(post.id, 'saved')} aria-label={post.saved ? 'Remove bookmark' : 'Save post'}><Bookmark size={21} fill={post.saved ? 'currentColor' : 'none'} /></button></div>
             <div className="post-copy"><strong className="like-count">{formatLikes(post.likes)} appreciations</strong><p><strong>{post.username}</strong>{post.caption && <> {post.caption}</>}</p>{post.comments.length > 0 && <button className="comments-link" onClick={() => setOpenComments((current) => ({ ...current, [post.id]: !current[post.id] }))}>{openComments[post.id] ? 'Hide' : 'View'} all {post.comments.length} {post.comments.length === 1 ? 'comment' : 'comments'}</button>}</div>
@@ -389,12 +609,13 @@ function App() {
             <input ref={fileInputRef} className="visually-hidden" type="file" accept="image/*" onChange={handleImageChange} />
             {draftImageName && <span className="file-name">{draftImageName} · optimized for sharing</span>}
             <label className="caption-label" htmlFor="caption">Add a caption</label><textarea id="caption" value={draftCaption} onChange={(event) => setDraftCaption(event.target.value)} placeholder="What would you like to remember about this?" maxLength={500} rows={4} />
-            <div className="composer-hint"><span>Only you can see your local posts on this device.</span><span>{draftCaption.length}/500</span></div>
-            <button className="primary-button share-button" type="submit" disabled={!draftImage || isCompressing}><Plus size={17} /> Share with your circle</button>
+            <div className="composer-audience"><label htmlFor="post-visibility">Who can see this post?</label><select id="post-visibility" value={postVisibility} onChange={(event) => setPostVisibility(event.target.value as 'public' | 'followers' | 'private')}><option value="public">Everyone · Public</option><option value="followers">Accepted followers</option><option value="private">Only me</option></select></div>
+            <div className="composer-hint"><span>{supabase ? (authUser ? 'Media is stored privately and access follows your audience setting.' : 'Sign in is required to publish a shared post.') : 'Local demo mode: only this browser can see your post.'}</span><span>{draftCaption.length}/500</span></div>
+            <button className="primary-button share-button" type="submit" disabled={!draftImage || isCompressing || isPublishing}><Plus size={17} /> {isPublishing ? 'Sharing…' : 'Share post'}</button>
           </form>
         </section>
       </div>}
-      {isAuthDialogOpen && <AuthDialog onClose={() => setIsAuthDialogOpen(false)} onContinueAsGuest={() => setIsAuthDialogOpen(false)} />}
+      {isAuthDialogOpen && isAuthReady && <AuthDialog onClose={() => setIsAuthDialogOpen(false)} onContinueAsGuest={() => setIsAuthDialogOpen(false)} />}
     </div>
   )
 }

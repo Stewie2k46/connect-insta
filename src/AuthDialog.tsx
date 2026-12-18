@@ -39,7 +39,9 @@ export default function AuthDialog({ onClose, onContinueAsGuest }: AuthDialogPro
         })
         if (authError) throw authError
         if (!data.session) {
-          setMessage('Check your email for a confirmation link, then come back and log in.')
+          setMode('login')
+          setPassword('')
+          setMessage('Account created. Confirm your email, then log in with the same email and password.')
         } else {
           onClose()
         }
